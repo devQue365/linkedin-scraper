@@ -1,4 +1,8 @@
 import logging
+import httpx
+import requests
+from queue import Queue
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Tuple
 import threading
@@ -10,6 +14,8 @@ import urllib
 from functools import wraps
 import sys
 import os
+from urllib.parse import quote_plus
+import random
 import settings
 
 # Configure logging
@@ -29,6 +35,10 @@ logger = logging.getLogger('models_logger')
 
 # Database connection string
 DATABASE_CONN_STRING = f"host={settings.settings.database_host} dbname={settings.settings.database_name} user={settings.settings.database_user} password={settings.settings.database_password}"
+
+# Fake useragents for real time spoofing
+SCRAPEOPS_API_KEY = settings.settings.scrapeops_api_key
+
 
 @dataclass
 class SearchConfig:
@@ -204,11 +214,122 @@ class DatabaseManager:
             logger.error(str(e))
             return None
         
-dbm = DatabaseManager()
+class LinkedinScraper:
+    """Linkedin profile scraper that supports bulk processing"""
+    def __init__(self, config: SearchConfig):
+        # For search configuration
+        self.config = config
+        # For database management
+        self.db_manager = DatabaseManager()
+        # For results queue
+        self.results_queue = Queue()
+        # Unique sesion id
+        self.session_id = datetime.now().strftime("%Y%m%d_%I%M%S")
+        # Optimized Header
+        self.headers = httpx.Headers(self.get_valid_header())
+    
+    def get_valid_header(self, api_key = SCRAPEOPS_API_KEY):
+        """Returns a valid header"""
+        # Get a list of valid headers
+        response = requests.get('http://headers.scrapeops.io/v1/browser-headers?api_key=' + api_key)
+        json_response = response.json()
+        headers =  json_response.get('result', [])
+        # Select a random header from the list
+        random_index = random.randint(0, len(headers) - 1)
+        return headers[random_index]
 
-ans = dbm.get_all_profiles()
-print(ans)
-'''
+
+    
+    def construct_search_query(self):
+        """Constructs search queries"""
+        queries = [] # List to store different variants of queries
+        base_site = "site:linkedin.com/in/" # Search for private profiles
+        # Hold various query chunks
+        query_chunks = [base_site]
+
+        # For job title
+        if self.config.job_title:
+            query_chunks.append(f'"{self.config.job_title}"') # enforce matching
+        # For skills
+        if self.config.skills:
+            # If there is a single skill i.e. len(skills tag) == 1
+            if len(self.config.skills) == 1:
+                query_chunks.append(f'"{self.config.skill[0]}"')
+            else:
+                # For multiple skills - "Python" OR "C++" OR ...
+                top_skills = " OR ".join([f'"{skill}"' for skill in self.config.skills])
+                query_chunks.append(top_skills)
+        # For location
+        if self.config.location:
+            query_chunks.appen(f'"{self.config.location}"')
+        # For target company
+        if self.config.target_company:
+            query_chunks.append(f'"{self.config.target_company}"')
+        #######################################################
+        'Get the primary comprehensive query'
+        primary_query = ' '.join(filter(None, query_chunks))
+        #######################################################
+        # Add to the query list
+        queries.append(primary_query)
+        
+        # Alternative focused queries
+        #######################################################
+        ## 1. Job Title + Company (Current Employees)
+        if self.config.job_title and self.config.target_company:
+            queries.append(f'{base_site} "{self.config.job_title} {self.config.target_company}" current')
+        ## 2. Top Skills + Location
+        if self.config.skills and self.config.location:
+            top_skills = ' '.join([f'"{skill}"' for skill in self.config.skills])
+            queries.append(f'{base_site} "{top_skills}" "{self.config.location}"')
+        ## 3. Job Title + Location
+        if self.config.job_title and self.config.location:
+            queries.append(f'{base_site} "{self.config.job_title}" "{self.config.location}"')
+        
+        ## 4. Skill-Focused (Top 3 Skills Only)
+        # Individual searches for each skill and location
+        if self.config.skills:
+            for skill in self.config.skills[:3]:
+                skill_focused_query = f'{base_site} "{skill}"'
+                # Optionally check for location
+                if self.config.location:
+                    skill_focused_query += f' "{self.config.location}"'
+                queries.append(skill_focused_query)
+        
+        # Other two alternative queries are of no use to us !!
+        #######################################################
+        return list(set(queries)) # Security check for duplicate queries
+
+    def search_google(self, query: str, page: int = 0):
+        """Search google results page by page"""
+        try:
+            # By default, Google search results are set to display 10 results per page for most users.
+            start_index = page * 10
+            target_url = f"https://www.google.com/search?q={quote_plus(query)}&start={start_index}&num=10"
+
+            # Proxy management
+            
+        except Exception as e:
+            pass
+    
+        
+
+'''     
 INSERT INTO profiles (url, title, snippet, search_query, page_number, name, location, company, url_hash) VALUES ('http', 'halo', 'abc is this side', 'search linkedin fool', 1, 'a', 'b', 'c', 'd');
 
+          [
+                ('Accept','text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7'),
+                ('Accept-Encoding', 'gzip, deflate, br, zstd'),
+                ('Accept-Language', 'en-US,en;q=0.9'),
+                ('Connection', 'keep-alive'),
+                ('sec-ch-ua', None) # Not initialized
+                ('sec-ch-ua-mobile', None) # Not initialized
+                ('sec-ch-ua-platform', None) # Not initialized
+                ('Sec-Fetch-Dest', 'iframe'),
+                ('Sec-Fetch-Mode', 'navigate'),
+                ('Sec-Fetch-Site', 'cross-site'),
+                ('sec-fetch-storage-access', 'active')
+                ('Cache-Control', 'max-age=0')
+                ('Upgrade-Insecure-Requests', '1'),
+                ('User-Agent', None) # Not initialized
+            ]
 '''
