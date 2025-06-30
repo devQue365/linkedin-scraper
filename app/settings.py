@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     max_results_per_query: int = 100 
     max_pages_per_query: int = 10
     concurrent_requests: int = 3
+    scrapeops_api_key: str # For fake user agents
 
     # Logging settings (defaults)
     log_level: str = "INFO"
@@ -52,6 +53,7 @@ class Settings(BaseSettings):
         max_concurrent_requests = {settings.concurrent_requests}
         max_results_per_query = {settings.max_results_per_query}
         max_pages_per_query = {settings.max_pages_per_query}
+        
         \n\n
         ENVIRONMENT SETTINGS :-
         debug = {settings.debug}
