@@ -1,10 +1,13 @@
+import aiohttp
 import logging
 import os
+import httpx
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 from enum import Enum
 import threading
+import urllib
 import random
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -53,6 +56,7 @@ class Proxy:
     rate_limit_reset: float = field(default_factory=time.time) # Pass function reference to be called for each instance
     response_times: List[float] = field(default_factory=list) # Store response times of proxies
     protocol: str = "http"
+    auth: Optional[Dict[str, str]] = None
 
     def __post_init__(self):
         if not self.response_times:
@@ -126,6 +130,12 @@ class ProxyManager:
         self.revival_check_interval: int = revival_check_interval
         self.health_check_url: str = health_check_url
         self.timeout = timeout
+        self.api_key: Dict[str, str] = {
+            'api_key': settings.settings.scrapeops_api_key,
+            'num_results': 100
+        }
+        # Initalize headers
+        self._headers = self._get_headers()
 
         # For thread safety
         self._lock = threading.Lock()
@@ -138,6 +148,28 @@ class ProxyManager:
         self._is_running = True # Used as a flag to indicate whether or not to run background process threads
         self._executor = ThreadPoolExecutor(max_workers=10)
 
+
+    # For header management
+    def _get_headers(self)->Dict[str, List[Dict[str, str]]]:
+        """Returns a JSON object containing valid headers"""
+        try:
+            url_safe_query = urllib.parse.urlencode(self.api_key)
+            r = httpx.get(f'http://headers.scrapeops.io/v1/browser-headers?{url_safe_query}', follow_redirects=True)
+            logger.info("Successfully fetched valid headers")
+        except Exception as e:
+            # If no header found then can't process the request
+            logger.critical("Could not fetch valid headers\n%s" % str(e))
+            raise Exception
+        json_response = r.json()
+        return json_response.get('result', [])
+    
+    @staticmethod
+    def _get_random_header(header_list) -> Dict[str, str]:
+        """Returns a random header from the list of valid headers"""
+        random_index = random.randint(0, len(header_list) - 1)
+        return header_list[random_index]
+    
+    # Proxy Management
     def _initialize_proxies(self, proxy_list: List[Dict[str, str]])->None:
         """Initialized a list of proxies from the list of inputted proxy credentials"""
         for proxy in proxy_list:
@@ -196,7 +228,7 @@ class ProxyManager:
             logger.info("Successfuly got the proxy with credentials\n%s" % selected_proxy)
             return selected_proxy
                 
-    def mark_proxy_as_failed(self, proxy: Proxy, error: Exception)->None:
+    def mark_proxy_failure(self, proxy: Proxy, error: Exception)->None:
         """Marks proxy as failed and implements a BAN/COOLDOWN depending on the need"""
         with self._lock:
             # Increment the failure count of the proxy
@@ -217,19 +249,69 @@ class ProxyManager:
             logger.info("Proxy marked as failed for the error %s" % str(error))
     
 
+    def mark_proxy_successfull(self, proxy: Proxy, response_time: float):
+        """Marks proxy as successfull"""
+        with self._lock:
+            proxy.success_count += 1
+            # Reduce the failure count by '1' while making sure that the count always remains to be positive
+            proxy.failure_count = max(0, proxy.failure_count-1)
+            proxy.status = ProxyStatus.ACTIVE
+            proxy.add_response_time(response_time)
+            logger.info("Marked %s:%s proxy as successfull !" %(proxy.host, proxy.port))
+    
+    async def _run_proxy_health_checkup(self, proxy: Proxy):
+        """Runs proxy health checkup"""
+        try:
+            # Instantiate a connector
+            connector = aiohttp.TCPConnector(verify_ssl=False, ssl=False)
+            timeout = aiohttp.ClientTimeout(total = self.timeout)
+            # Get a random header
+            header = ProxyManager._get_random_header(self._headers)
+            # Create a client session (Context-managed)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=header) as session:
+                if proxy.auth:
+                    proxy_auth = aiohttp.BasicAuth(proxy.auth['username'], proxy.auth['password'])
+                else:
+                    proxy_auth = None
+                # Mark the start of the session
+                start_time = time.time()
+                # Create a aiohttp request
+                async with session.get(url = self.health_check_url, allow_redirects=True, proxy=proxy.get_url, proxy_auth=proxy_auth) as response:
+                    end_time = time.time()
+                    response_time = end_time - start_time
+                    data = await response.json()
+                    logger.info("Headers from response : %s" % response.request_info.headers)
+                    logger.info("Data from response : %s" % data)
+                    if response.status == 200:
+                        proxy.add_response_time(response_time)
+                        return True
+                    else:
+                        logger.warning("Health check on proxy %s:%s failed as the status code was not 200 OK!" % (proxy.host, proxy.port))
+                        return False
+
+        except Exception as e:
+            logger.warning("Health check on proxy %s:%s failed due to exception : %s !" % (proxy.host, proxy.port, str(e)))
+            return False
+     
+    async def _run_proxy_revival_task(self):
+        pass
+
+async def main():
+    pm = ProxyManager(
+        proxy_list=[
+            {"host": "23.45.67.89", "port": 8080},
+            {"host": "52.14.23.56", "port": 3128},
+            {"host": "104.244.42.193", "port": 8080},
+            {"host": "34.200.123.45", "port": 8000},
+            {"host": "192.0.2.44", "port": 8081}
+        ]
+    )
 
 
 
-pm = ProxyManager(
-    proxy_list=[
-        {"host": "23.45.67.89", "port": 8080},
-        {"host": "52.14.23.56", "port": 3128},
-        {"host": "104.244.42.193", "port": 8080},
-        {"host": "34.200.123.45", "port": 8000},
-        {"host": "192.0.2.44", "port": 8081}
-    ]
-)
-pm.get_proxy()
+
+
+    pm.get_proxy()
 
 
 
