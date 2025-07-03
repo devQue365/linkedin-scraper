@@ -1,20 +1,18 @@
 import logging
 import httpx
-import requests
+import asyncio
 from queue import Queue
 from datetime import datetime
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Tuple
-import threading
+from typing import Optional, List, Dict, Tuple, IO
 import psycopg
 from psycopg.rows import dict_row
 import time
+import csv
 import hashlib
 import urllib
 from functools import wraps
-import sys
-import os
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlencode
 import random
 import settings
 
@@ -69,16 +67,156 @@ class ProfileResult:
     location: Optional[str] = None
     company: Optional[str] = None
 
+# class ProxyManager:
+#     """Manages proxy rotation while scraping"""
+#     async def __init__(self, proxy_list: List[str] = None):
+#         """Initialize the proxy manager"""
+#         self.proxy_list = proxy_list
+#         self.lock = asyncio.lock() # avoid race conditions
+#         self.failed_proxies = set() # avoid duplicates
+#         self.headers : List[Dict[str, str]] = await self.get_headers() # Get valid headers
+#         self.session: httpx.Client = httpx.AsyncClient() # Proxy Manager exclusive Client Connection pool
+#         # API key to get valid headers
+#         self.api_key = {
+#             'api_key': SCRAPEOPS_API_KEY,
+#             'num_results': 100
+#         } 
+
+    
+#     async def get_headers(self)->Dict[str, List[Dict[str, str]]]:
+#         """Returns a JSON object containing valid headers"""
+#         try:
+#             r = await self.session.get('http://headers.scrapeops.io/v1/browser-headers?' + self.api_key, follow_redirects=True)
+#             logger.info("Successfully fetched valid headers")
+#         except Exception as e:
+#             # If no header found then can't process the request
+#             logger.critical("Could not fetch valid headers\n%s" % str(e))
+#             return []
+#         json_response = r.json()
+#         return json_response.get('result', [])
+
+#     @staticmethod
+#     def get_random_header(header_list) -> Dict[str, str]:
+#         """Returns a random header from the list of valid headers"""
+#         random_index = randint(0, len(header_list) - 1)
+#         return header_list[random_index] 
+
+    
+#     def construct_proxy_url(self, proxy: Dict[str, str]):
+#         """
+#         Constructs a valid proxy url string from proxy credentials\n
+#         Expected format :\n ```
+#         {
+#             'user': proxy_username,
+#             'password': proxy_password,
+#             'host': host,
+#             'port': port
+#         }
+#         ```\n
+#         Expected output : ```proxy_username:proxy_password@host:port```
+#         """
+#         return f"{proxy['user']}:{proxy['password']}@{proxy['host']}:{proxy['port']}"
+    
+
+    
+#     async def check_proxy(self, proxy: str):
+#         """Check proxies from a pool of proxies"""
+#         # Only proceed if header list is available
+#         assert self.headers, logger.critical("Cannot continue with checking proxies as the header list to be refered is empty !")
+#         # Construct the proxy url
+#         proxy_url = self.construct_proxy_url(proxy)
+#         # Implicitly get valid headers
+#         header_to_be_used = ProxyManager.get_random_header(self.headers)
+#         # Get random headers fot the current instance
+#         httpx_headers = httpx.Headers(header_to_be_used)
+#         # Line up the proxy according to a specific format
+#         proxies = {
+#             "all://": f"http://{proxy_url}",
+#         }
+
+#         try:
+#             r = await self.session.get('https://httpbin.org/headers', headers=httpx_headers, prox follow_redirects=True)
+#             logger.info("Checking for %s ..." % proxy)
+#             if r.status_code == 200:
+#                 logger.info("Proxy %s worked correctly !\n\n" % proxy)
+#                 return proxy
+#             logger.warning("Proxy %s failed !\n\n" % proxy)
+#         except Exception as e:
+
+    
+#     async def mark_proxy_as_failed(self, proxy: str):
+#             async with self.lock:
+#                 self.failed_proxies.add(proxy)
+
+
+
+
 class ProxyManager:
-    """Manages proxy rotation for requests"""
-    def __init__(self, proxy_list: List[str] = None):
+    """Manages proxy related operations"""
+    def __init__(self, proxy_list: Optional[List[Dict[str, str]]] = None):
         self.proxies = proxy_list
-        self.current_idx = 0 # (current index = 0)
-        self.lock = threading.lock() # avoid race conditions
-        self.failed_proxies = set() # avoid duplicates
+        self.clients: Dict[str, httpx.Client] = dict() # Holds client sessions to manage proxies and can be reused 
+        self.api_key: Dict[str, str] = {
+            'api_key': SCRAPEOPS_API_KEY,
+            'num_results': 100
+        }
+        self.headers = self.get_headers()
+    # For header management
+    def get_headers(self)->Dict[str, List[Dict[str, str]]]:
+        """Returns a JSON object containing valid headers"""
+        try:
+            url_safe_query = urlencode(self.api_key)
+            r = httpx.get(f'http://headers.scrapeops.io/v1/browser-headers?{url_safe_query}', follow_redirects=True)
+            logger.info("Successfully fetched valid headers")
+        except Exception as e:
+            # If no header found then can't process the request
+            logger.critical("Could not fetch valid headers\n%s" % str(e))
+            raise Exception
+        json_response = r.json()
+        return json_response.get('result', [])
+    
+    @staticmethod
+    def get_random_header(header_list) -> Dict[str, str]:
+        """Returns a random header from the list of valid headers"""
+        random_index = random.randint(0, len(header_list) - 1)
+        return header_list[random_index] 
 
+    # For proxy management
+    @staticmethod
+    def construct_proxy_url(proxy: Dict[str, str])->str:
+        """
+        Constructs a valid proxy url string from proxy credentials\n
+        Expected format :\n ```
+        {
+            'user': proxy_username,
+            'password': proxy_password,
+            'host': host,
+            'port': port
+        }
+        ```\n
+        Expected output : ```proxy_username:proxy_password@host:port```
+        """
+        return f"{proxy['user']}:{proxy['password']}@{proxy['host']}:{proxy['port']}"
+    
+    async def init_proxy_pool(self)->None:
+        """Initializes the proxy pool"""
+        # Strict check the availability of proxies
+        if self.proxies: 
+            for proxy in self.proxies:
+                # Construct proxy URL
+                proxy_url = ProxyManager.construct_proxy_url(proxy)
+                # Add to client session manager
+                self.clients[proxy_url] = httpx.AsyncClient(proxy={"all://": proxy_url}, follow_redirects=True)
+            logger.info("Initialized the proxy pool !")
+        else:
+            logger.warning("Usage of proxies have been declined by the user !")
 
-    # To circulate and get a proxy
+    async def close_pool(self):
+        for client in self.clients.values():
+            await client.aclose()
+
+    def fetch_client(self):
+        client = random.choice()
 
 class DatabaseManager:
     """Manages Postgres database for storing results and avoiding duplicates"""          
@@ -219,6 +357,8 @@ class LinkedinScraper:
     def __init__(self, config: SearchConfig):
         # For search configuration
         self.config = config
+        # For proxy management
+        self.proxy_manager = ProxyManager(proxy_list=config.proxy_list)
         # For database management
         self.db_manager = DatabaseManager()
         # For results queue
@@ -231,7 +371,7 @@ class LinkedinScraper:
     def get_valid_header(self, api_key = SCRAPEOPS_API_KEY):
         """Returns a valid header"""
         # Get a list of valid headers
-        response = requests.get('http://headers.scrapeops.io/v1/browser-headers?api_key=' + api_key)
+        response = httpx.get('http://headers.scrapeops.io/v1/browser-headers?api_key=' + api_key, follow_redirects=True)
         json_response = response.json()
         headers =  json_response.get('result', [])
         # Select a random header from the list
@@ -307,7 +447,12 @@ class LinkedinScraper:
             target_url = f"https://www.google.com/search?q={quote_plus(query)}&start={start_index}&num=10"
 
             # Proxy management
-            
+            if self.config.proxies_enabled and self.config.proxy_list:
+                proxy = self.fetch_proxy(self.config.proxy_list)
+                proxy_settings = {
+                    'http://': f'http://{proxy}',
+                    'https://': 'https://{proxy}',
+                }
         except Exception as e:
             pass
     
@@ -333,3 +478,7 @@ INSERT INTO profiles (url, title, snippet, search_query, page_number, name, loca
                 ('User-Agent', None) # Not initialized
             ]
 '''
+async def main():
+    pm = ProxyManager()
+    await pm.init_proxy_pool()
+asyncio.run(main())
