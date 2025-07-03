@@ -1,0 +1,9 @@
+httpx
+httpx[cli]
+aiohttp
+bs4
+sqlalchemy
+psycopg
+dotenv
+pydantic_settings
+fake-useragent
