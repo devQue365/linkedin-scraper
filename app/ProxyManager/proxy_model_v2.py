@@ -240,7 +240,7 @@ class ProxyManager:
         self.proxy_pool = proxy_pool
         self.rate_limit_per_minute = rate_limit_per_minute
 
-        # ProxyManager.___headers = ProxyManager.__get_headers()
+        self.___headers = self.__get_headers()
 
         # Durations
         self.revival_check_interval = revival_check_interval
@@ -279,9 +279,17 @@ class ProxyManager:
                 # Optional Parameters
                 username = proxy.get("username", None)
                 password = proxy.get("password", None)
+                protocol = proxy.get("protocol", "http")
                 # Create proxy object
-                self.proxies.append(proxy)
-                self._proxy_heap.append(proxy)
+                p = Proxy(
+                    host = host,
+                    port = port,
+                    username = username,
+                    password = password,
+                    protocol = protocol
+                )
+                self.proxies.append(p)
+                self._proxy_heap.append(p)
         except Exception as e:
             logging.error(e)
             raise Exception
@@ -292,6 +300,7 @@ class ProxyManager:
             raise ValueError("Invalid Proxy Pool !")
         # Heapify
         heapq.heapify(self._proxy_heap)
+        logger.info(f"{Colors.SUCCESS}Initialized {len(self.proxies)} proxies successfully !{Colors.DEFAULT}")
         
     @staticmethod
     def _get_random_header(header_list) -> Dict[str, str]:
@@ -330,8 +339,46 @@ class ProxyManager:
             # Mark it as created
             self._session_created_at = current_time
     
-    async def perform_health_check(self, proxy: Proxy)->bool:
-        """Performs proxy health check"""
+    async def _revive_proxies(self)->None:
+        """Check banned proxies and try to revive them"""
+        # Get the BANNED proxies
+        banned_proxies = [proxy for proxy in self.proxies if proxy.status == ProxyStatus.BANNED]
+        # Save CPU cycles and simply stop the process
+        if not banned_proxies:
+            logger.warning(f"{Colors.NOTE}REVIVAL: No banned proxies found !{Colors.DEFAULT}")
+            return
+        # Semaphore is set to 5 so that at a time only 5 coroutines could perform the process of UNBANNING the proxies and thus access this shared resource
+        semaphore = asyncio.Semaphore(5)
+
+        async def run_revival(proxy: Proxy):
+            """Runs revival coroutine on each proxy"""
+            async with semaphore:
+                try:
+                    # Temporarily mark the status of the proxy as REVIVING
+                    proxy.status = ProxyStatus.REVIVING
+                    if await self._run_health_checkup(proxy):
+                        async with self._lock:
+                            proxy.status = ProxyStatus.ACTIVE
+                            proxy.consecutive_failure = 0
+                            proxy.banned_until = None
+                            logger.info(f"{Colors.SUCCESS}REVIVAL: Successfully revived {proxy._url} proxy")
+                    else:
+                        async with self._lock:
+                            proxy.status = ProxyStatus.BANNED
+                            proxy.banned_until = time.time() + self.ban_duration
+                            logger.warning(f"{Colors.NOTE}REVIVAL: Could not revive proxy {proxy._url} ...{Colors.DEFAULT}")
+                except Exception as e:
+                    async with self._lock:
+                        proxy.status = ProxyStatus.BANNED
+                        proxy.banned_until = time.time() + self.ban_duration
+                    logger.error(f"{Colors.ERROR}REVIVAL: Error reviving proxy {proxy._url} ... ERROR: {e}{Colors.DEFAULT}")
+
+        # Gather all the tasks and run concurrently
+        await asyncio.gather(*[run_revival(proxy) for proxy in banned_proxies], return_exceptions=True)
+            
+
+    async def _run_health_checkup(self, proxy: Proxy)->bool:
+        """Performs routine proxy health checkup"""
         try:
             # Get the shared session
             await self._ensure_session
@@ -339,7 +386,7 @@ class ProxyManager:
             # Make an asynchronous request  using 'with'asynchronous context manager
             async with self._session.get(
                 url = self.health_check_url,
-                headers = self._get_random_header(ProxyManager.__headers),
+                headers = self._get_random_header(self.___headers),
                 allow_redirects=True,
                 proxy=proxy._url,
                 proxy_auth=aiohttp.BasicAuth(proxy.username, proxy.password) if proxy._auth else None,
@@ -353,11 +400,14 @@ class ProxyManager:
                     proxy.add_response_time(response_time)
                     return True
                 else:
-                    logger.error(f"{Colors.NOTE}REVIVAL: Proxy {proxy._url} could not be revived ... HTTP_STATUS_CODE({response.status}){Colors.DEFAULT}")
+                    logger.error(f"{Colors.NOTE}HEALTH_CHECKUP: Proxy {proxy._url} could not be revived ... HTTP_STATUS_CODE({response.status}){Colors.DEFAULT}")
                     return False
+                
         except Exception as e:
-            logger.error(f"{Colors.NOTE}REVIVAL: Proxy {proxy._url} could not be revived ... H EXCEPTION({e}){Colors.DEFAULT}")
+            logger.error(f"{Colors.NOTE}HEALTH_CHECKUP: Proxy {proxy._url} could not be revived ...  EXCEPTION({e}){Colors.DEFAULT}")
             return False
+        
+
 async def main():
     proxies = [
         {"host": "103.250.130.106", "port": 1111},
@@ -368,6 +418,8 @@ async def main():
     ]
 
     pm = ProxyManager(proxy_pool=proxies)
-
+    # random_p = random.choice(pm.proxies)
+    ans = await pm._run_health_checkup(pm.proxies[0])
+    print(ans)
 if __name__ == '__main__':
     asyncio.run(main())
