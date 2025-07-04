@@ -259,14 +259,22 @@ class ProxyManager:
         # Proxy Management
         self.proxies: List[Proxy] = []
         self._proxy_heap: List[Proxy] = []
+        # Statistics (To be plotted soon)
+        self.__proxy_stats = {
+            "total_client_requests": 0,
+            "successfull_requests": 0,
+            "failed_requests": 0,
+            "proxies_baned": 0,
+            "proxies_revived": 0
+        }
         # Locking
         self._lock = asyncio.Lock()
         # Background Tasks
         self.bg_tasks: List[asyncio.Task] = []
-        # Initialize proxies
-        self._initialize_proxies(proxy_pool)
         # Shutdown event
         self.shutdown = asyncio.Event()
+        # Initialize proxies
+        self._initialize_proxies(proxy_pool)
 
 
     def _initialize_proxies(self, proxy_pool: List[Dict[str, Any]]):
@@ -339,6 +347,30 @@ class ProxyManager:
             # Mark it as created
             self._session_created_at = current_time
     
+    async def apply_proxy_penalty(self, proxy: Proxy, error: str):
+        """Applies appropriate penalty to the proxy"""
+        try:
+            # Record proxy as failed
+            proxy.record_failure(error)
+            current_time = time.time()
+
+            # Check for consecutive failures
+            if proxy.consecutive_failure >= self.max_consecutive_failures:
+                # BAN the proxy
+                proxy.status = ProxyStatus.BANNED
+                proxy.banned_until = current_time + self.ban_duration
+                # Reflect in stats
+                self.__proxy_stats['failed_requests'] += 1
+                logger.error(f"{Colors.ERROR}ProxyPenalty: Proxy {proxy._url} banned after {proxy.consecutive_failure} consecutive failures !{Colors.DEFAULT}")
+            else:
+                # Impose a COOLDOWN
+                proxy.status = ProxyStatus.COOLDOWN
+                proxy.cooldown_until = current_time + self.cooldown_duration
+                logger.warning(f"{Colors.NOTE}ProxyPenalty: Imposed a cooldown on proxy {proxy._url} for {self.cooldown_duration} seconds ...{Colors.DEFAULT}")
+        except Exception as e:
+            logger.error(f"ProxyPenalty: Encountered error => {e}")
+
+
     async def _revive_proxies(self)->None:
         """Check banned proxies and try to revive them"""
         # Get the BANNED proxies
@@ -361,6 +393,7 @@ class ProxyManager:
                             proxy.status = ProxyStatus.ACTIVE
                             proxy.consecutive_failure = 0
                             proxy.banned_until = None
+                            self.__proxy_stats['proxies_revived'] += 1
                             logger.info(f"{Colors.SUCCESS}REVIVAL: Successfully revived {proxy._url} proxy")
                     else:
                         async with self._lock:
@@ -418,8 +451,9 @@ async def main():
     ]
 
     pm = ProxyManager(proxy_pool=proxies)
-    # random_p = random.choice(pm.proxies)
-    ans = await pm._run_health_checkup(pm.proxies[0])
+    random_p = random.choice(pm.proxies)
+    # ans = await pm._run_health_checkup(pm.proxies[0])
+    ans = await pm.apply_proxy_penalty(random_p, "Just a test")
     print(ans)
 if __name__ == '__main__':
     asyncio.run(main())
