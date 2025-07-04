@@ -1,21 +1,37 @@
+import asyncio
+import aiohttp
+import httpx
+import heapq
 import logging
+import random
+import urllib
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Tuple, List, NoReturn
+from typing import Optional, Dict, Tuple, List, Any, NoReturn
 from collections import deque
 import time
 
 import sys
 import os
-"""To import extrenal sibling module"""
+########################################################
+"""To import extrenal sibling modules"""
 curr_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(curr_dir)
 # Add to system path
 sys.path.append(parent_dir)
+########################################################
+
 import settings
 
 # Instantiate logger 
-logging.basicConfig(format = "%(asctime)s - %(module)s - %(function)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S", handlers=[logging.StreamHandler(), logging.FileHandler(filename = settings.settings.log_file, mode='w', encoding='utf-8')])
+logging.basicConfig(format = "%(asctime)s - %(module)s - %(funcName)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S %p", handlers=[logging.StreamHandler(), logging.FileHandler(filename = settings.settings.log_file, mode='w', encoding='utf-8')])
+logger = logging.getLogger("__ProxyManager__")
+
+class Colors:
+    DEFAULT = "\033[0m"
+    ERROR = "\033[1m\033[31m"
+    SUCCESS = "\033[1m\033[32m"
+    NOTE = "\033[1m\033[35m"
 
 # Enumerated Constants (Clean definition of name value pairs)
 class ProxyStatus:
@@ -37,8 +53,6 @@ class Proxy:
     password: Optional[str] = None
     protocol: str = "http"
     status: ProxyStatus = ProxyStatus.ACTIVE
-    # Authentication
-    _auth: bool = False
     # Hit/Miss Counts
     success_counts: int = 0
     failure_counts: int = 0
@@ -77,6 +91,9 @@ class Proxy:
             return f"{self.protocol}://{self.username}:{self.password}@{self.host}:{self.port}"
         return f"{self.protocol}://{self.host}:{self.port}"
     
+    @property
+    def _auth(self)->bool:
+        return bool(self.username and self.password)
     @property
     def _is_available(self)->bool:
         """Checks if the proxy is available or not"""
@@ -138,7 +155,15 @@ class Proxy:
         # Final check with respect to the user specified rate limit
         return len(self.rate_limiting_window) < rate_limit
 
+
     # Record successfull and failure events
+    def record_request(self)->NoReturn:
+        """Record the request made using proxy"""
+        current_time = time.time()
+        self.last_used = current_time
+        self.rate_limiting_window.append(current_time)
+
+
     def record_success(self, response_time: float)->NoReturn:
         """Record success of the proxy :)"""
         # Get the current time
@@ -149,6 +174,7 @@ class Proxy:
         self.status = ProxyStatus.ACTIVE
         self.last_success = current_time
     
+
     def record_failure(self, error: str = "NA")->NoReturn:
         """Record failure of the proxy :("""
         # Get the current time
@@ -160,6 +186,7 @@ class Proxy:
         if self.consecutive_failure >= 3:
             self.response_times.clear()
     
+
     # Essential Operator Overloading
     def __lt__(self, other):
         """For heap (priority) operations, prefer faster proxies **(strict)**"""
@@ -169,6 +196,178 @@ class Proxy:
         return f"{self._url}, {self.status}"
 
 
+# Intelligent Asynchronous Proxy Management System
+class ProxyManager:
+    """Intelligent Async Enabled Proxy Manager Session\nThe default values represent the preferred maximum threshold to be applied. **However, the dynamic nature allows users to change the config of the manager according to their requirements :)**"""
+
+    """### Proxy Manager Shared Resources ###"""
+
+    __api_key: Dict[str, str] = {
+        'api_key': settings.settings.scrapeops_api_key,
+        'num_results': 100
+    }
+
+    @classmethod
+    def __get_headers(cls)->Dict[str, List[Dict[str, str]]]:
+        """Returns a JSON object containing valid headers"""
+        try:
+            url_safe_query = urllib.parse.urlencode(cls.__api_key)
+            r = httpx.get(f'http://headers.scrapeops.io/v1/browser-headers?{url_safe_query}', follow_redirects=True)
+            logger.info("Successfully fetched valid headers")
+        except Exception as e:
+            # If no header found then can't process the request
+            logger.critical("Could not fetch valid headers\n%s" % str(e))
+            raise Exception
+        json_response = r.json()
+        return json_response.get('result', [])
+    
+
+    ___headers: List[Dict[str, Any]] = None
+
+    def __init__(
+            self,
+            proxy_pool: List[Dict[str, Any]],
+            cooldown_duration: int = 300, # (Preferred Threshold 5 minutes)
+            ban_duration: int = 600, # (Preferred Threshold 10 minutes)
+            max_retries: int = 3,
+            max_consecutive_failures: int = 3,
+            revival_check_interval: int = 600, # (Preferred Threshold 10 minutes)
+            request_timeout: int = 10,
+            session_timeout: int = 10,
+            health_check_url: str = "http://httpbin.org/ip",
+            rate_limit_per_minute: int = 60
+    ):
+        self.proxy_pool = proxy_pool
+        self.rate_limit_per_minute = rate_limit_per_minute
+
+        # ProxyManager.___headers = ProxyManager.__get_headers()
+
+        # Durations
+        self.revival_check_interval = revival_check_interval
+        self.cooldown_duration = cooldown_duration
+        self.ban_duration = ban_duration
+        # Attempts
+        self.max_retries = max_retries
+        self.max_consecutive_failures = max_consecutive_failures
+        # Session Management
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._session_created_at: Optional[float] = None
+        # Timeouts
+        self.request_timeout = request_timeout
+        self.session_timeout = session_timeout
+        self.health_check_url = health_check_url
+        # Proxy Management
+        self.proxies: List[Proxy] = []
+        self._proxy_heap: List[Proxy] = []
+        # Locking
+        self._lock = asyncio.Lock()
+        # Background Tasks
+        self.bg_tasks: List[asyncio.Task] = []
+        # Initialize proxies
+        self._initialize_proxies(proxy_pool)
+        # Shutdown event
+        self.shutdown = asyncio.Event()
+
+
+    def _initialize_proxies(self, proxy_pool: List[Dict[str, Any]]):
+        """Initializes proxies based on the input pool"""
+        try:
+            for proxy in proxy_pool:
+                # Get the mandatory credentials
+                host = proxy['host']
+                port = proxy['port']
+                # Optional Parameters
+                username = proxy.get("username", None)
+                password = proxy.get("password", None)
+                # Create proxy object
+                self.proxies.append(proxy)
+                self._proxy_heap.append(proxy)
+        except Exception as e:
+            logging.error(e)
+            raise Exception
+        
+        # Check for the proxies instantiated
+        if not self.proxies:
+            logging.critical("No proxies fetched, check the proxy_pool and other configs for reference ...")
+            raise ValueError("Invalid Proxy Pool !")
+        # Heapify
+        heapq.heapify(self._proxy_heap)
+        
+    @staticmethod
+    def _get_random_header(header_list) -> Dict[str, str]:
+        """Returns a random header from the list of valid headers"""
+        random_index = random.randint(0, len(header_list) - 1)
+        return header_list[random_index]
+    
+    @property
+    async def _ensure_session(self)->bool:
+        """Ensures that we have a valid session"""
+        # Get current time
+        current_time = time.time()
+        # Check whether to close the session and refresh it
+        if not self._session or self._session.closed  or (self._session_created_at and current_time - self._session_created_at > self.session_timeout):
+            # If the session exists, wait for it to close
+            if self._session and not self._session.closed:
+                await self._session.close()
+            
+            # For essential params of the pooled session
+            tcp_connector = aiohttp.TCPConnector(
+                ssl = False,
+                use_dns_cache=True,
+                ttl_dns_cache=300, # 5 minutes for Time To Live
+                limit = 100, # 100 concurrent connections | 20 effectively
+                limit_per_host=5, # 10 concurret connections per host
+                enable_cleanup_closed=True # some SSL servers do not properly complete SSL shutdown process, in that case asyncio leaks ssl connections. If this parameter is set to True, aiohttp additionally aborts underlining transport after 2 seconds. It is off by default.
+            )
+            client_timeout = aiohttp.ClientTimeout(total=self.request_timeout)
+
+            # Define a connection pool
+            self._session = aiohttp.ClientSession(
+                connector = tcp_connector,
+                timeout= client_timeout
+            )
+
+            # Mark it as created
+            self._session_created_at = current_time
+    
+    async def perform_health_check(self, proxy: Proxy)->bool:
+        """Performs proxy health check"""
+        try:
+            # Get the shared session
+            await self._ensure_session
+            start_time = time.time()
+            # Make an asynchronous request  using 'with'asynchronous context manager
+            async with self._session.get(
+                url = self.health_check_url,
+                headers = self._get_random_header(ProxyManager.__headers),
+                allow_redirects=True,
+                proxy=proxy._url,
+                proxy_auth=aiohttp.BasicAuth(proxy.username, proxy.password) if proxy._auth else None,
+                timeout=aiohttp.ClientTimeout(total = self.request_timeout),
+            ) as response:
+                end_time = time.time()
+                response_time = end_time - start_time
+
+                # Check for SUCCESS
+                if response.status == 200:
+                    proxy.add_response_time(response_time)
+                    return True
+                else:
+                    logger.error(f"{Colors.NOTE}REVIVAL: Proxy {proxy._url} could not be revived ... HTTP_STATUS_CODE({response.status}){Colors.DEFAULT}")
+                    return False
+        except Exception as e:
+            logger.error(f"{Colors.NOTE}REVIVAL: Proxy {proxy._url} could not be revived ... H EXCEPTION({e}){Colors.DEFAULT}")
+            return False
+async def main():
+    proxies = [
+        {"host": "103.250.130.106", "port": 1111},
+        {"host": "103.77.60.10", "port": 8080},
+        {"host": "185.157.160.252", "port": 8118},
+        {"host": "45.233.90.10", "port": 443},
+        {"host": "78.130.246.65", "port": 1881}
+    ]
+
+    pm = ProxyManager(proxy_pool=proxies)
+
 if __name__ == '__main__':
-    p = Proxy('usg',1829)
-    print(p)
+    asyncio.run(main())
