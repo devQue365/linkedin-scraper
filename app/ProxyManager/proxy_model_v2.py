@@ -24,7 +24,7 @@ sys.path.append(parent_dir)
 import settings
 
 # Instantiate logger 
-logging.basicConfig(format = "%(asctime)s - %(module)s - %(funcName)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S %p", handlers=[logging.StreamHandler(), logging.FileHandler(filename = settings.settings.log_file, mode='w', encoding='utf-8')])
+logging.basicConfig(level = logging.INFO, format = "%(asctime)s - %(module)s - %(funcName)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S %p", handlers=[logging.StreamHandler(), logging.FileHandler(filename = settings.settings.log_file, mode='w', encoding='utf-8')])
 logger = logging.getLogger("__ProxyManager__")
 
 class Colors:
@@ -158,7 +158,7 @@ class Proxy:
 
     # Record successfull and failure events
     def record_request(self)->NoReturn:
-        """Record the request made using proxy"""
+        """Records proxy request"""
         current_time = time.time()
         self.last_used = current_time
         self.rate_limiting_window.append(current_time)
@@ -222,7 +222,7 @@ class ProxyManager:
         return json_response.get('result', [])
     
 
-    ___headers: List[Dict[str, Any]] = None
+    ___headers: List[Dict[str, Any]] = [{"Test": "optional"}]
 
     def __init__(
             self,
@@ -240,7 +240,7 @@ class ProxyManager:
         self.proxy_pool = proxy_pool
         self.rate_limit_per_minute = rate_limit_per_minute
 
-        self.___headers = self.__get_headers()
+        # self.___headers = self.__get_headers()
 
         # Durations
         self.revival_check_interval = revival_check_interval
@@ -261,7 +261,7 @@ class ProxyManager:
         self._proxy_heap: List[Proxy] = []
         # Statistics (To be plotted soon)
         self.__proxy_stats = {
-            "total_client_requests": 0,
+            "total_requests": 0,
             "successfull_requests": 0,
             "failed_requests": 0,
             "proxies_baned": 0,
@@ -347,6 +347,50 @@ class ProxyManager:
             # Mark it as created
             self._session_created_at = current_time
     
+    async def fetch_proxy(self, _optimal = False)->Optional[Proxy]:
+        """Fetches proxy from the proxypool. If want proxy with least average response time then can set the flag ```_optimal = True```"""
+        # To overcome the problems caused by concurrent access
+        async with self._lock:
+            # Get the available proxies
+            available_proxies = [proxy for proxy in self.proxies if proxy.is_request_capable]
+            # If none of the proxies found then stop the process and report
+            if not available_proxies:
+                logger.error(f"{Colors.ERROR}ProxyFetch: No request capable proxy in proxy pool{Colors.DEFAULT}")
+                return None
+            
+            # If the user wants an optimal proxy
+            if _optimal:
+                # Only consider the proxies with response times
+                optimal_proxies = [proxy for proxy in available_proxies if proxy.response_times]
+                
+                if not optimal_proxies:
+                    random.shuffle(available_proxies)
+                    selected_proxy = random.choice(available_proxies)
+                else:
+                    selected_proxy = min(optimal_proxies, key = lambda proxy: proxy.get_average_response_time)
+            else:
+                random.shuffle(available_proxies)
+                selected_proxy = random.choice(available_proxies)
+        
+            # Record request
+            selected_proxy.record_request()
+            logger.info(f"{Colors.SUCCESS}ProxyFetch: Fetched {selected_proxy._url} [_optimal = {_optimal}] {Colors.DEFAULT}")
+            return selected_proxy
+
+    async def _revival_worker(self):
+        """Background task to check and revive proxies"""
+        # Ensuring that the ProxyaManager is in active | working state
+        while not self.shutdown.is_set():
+            try:
+                await self._revive_proxies()
+                await asyncio.sleep(self.revival_check_interval)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.critical(f"REVIVAL_WORKER: Could not perform task due to error : {e}\nRetrying in 1 minute ...")
+                await asyncio.sleep(60) # Retry again in 60 seconds
+
+
     async def apply_proxy_penalty(self, proxy: Proxy, error: str):
         """Applies appropriate penalty to the proxy"""
         try:
@@ -419,7 +463,6 @@ class ProxyManager:
             # Make an asynchronous request  using 'with'asynchronous context manager
             async with self._session.get(
                 url = self.health_check_url,
-                headers = self._get_random_header(self.___headers),
                 allow_redirects=True,
                 proxy=proxy._url,
                 proxy_auth=aiohttp.BasicAuth(proxy.username, proxy.password) if proxy._auth else None,
@@ -441,6 +484,110 @@ class ProxyManager:
             return False
         
 
+    async def make_request(
+        self,
+        url: str,
+        http_method: str = "GET",
+        data: Optional[Any] = None,
+        json_data: Optional[Dict[str, Any]] = None,
+        max_retries: Optional[int] = None,
+        need_optimal: bool = False
+    )->Dict[str, Any]:
+        """Makes an intelligent HTTP request"""
+        
+        # Set max retries if needed
+        if not max_retries:
+            max_retries = self.max_retries
+        # Ensure the avialability of session
+        await self._ensure_session
+
+        used_proxies = [] # Stores the URL of used proxies
+        for attempt in max_retries:
+            # Fetch proxy from proxy pool
+            proxy = await self.fetch_proxy(need_optimal)
+
+            # If not fetched
+            if not proxy:
+                # Exponential backoff -> Good for managing scarce resources, Here - Proxies
+                await asyncio.sleep(2**attempt, 10) # max_endurance = 10s
+                continue # retry
+
+            # We don't want to use the same proxy again and again => retry !!
+            if proxy._url in used_proxies and attempt < max_retries - 1:
+                continue
+            
+            # Mark the proxy as used => add to used_proxies container
+            used_proxies.append(proxy._url)
+            
+            try:
+                # Compute the start time
+                start_time = time.time()
+                # Make an asynchronous request
+                async with self._session.request(
+                    method = http_method,
+                    url = url,
+                    json = json_data,
+                    data = data,
+                    headers = self._get_random_header(self.___headers),
+                    proxy = proxy._url
+                ) as response:
+                    response.raise_for_status()
+                    response_time = time.time() - start_time
+                    response_data = await response.text()
+
+                    # Check for the response status
+                    if response.status < 400:
+                        # Mark it as failed
+                        async with self._lock:
+                            proxy.record_success(response_time=response_time)
+                            # Reflect in the stats
+                            self.__proxy_stats['successfull_requests'] += 1
+                            self.__proxy_stats['total_requests'] += 1
+                            logger.info(f"{Colors.SUCCESS}***** RESULT: Proxy {proxy._url} worked successfully ! *****{Colors.DEFAULT}")
+                    else:
+                        # Mark proxy as failed
+                        async with self._lock:
+                            error = f"HTTP_STATUS_{response.status}"
+                            await self.apply_proxy_penalty(proxy, error = error)
+                            # Reflect in stats
+                            self.__proxy_stats["failed_requests"] += 1
+                            self.__proxy_stats['total_requests'] += 1
+                            logger.error(f"{Colors.ERROR}***** RESULT: Proxy {proxy._url} Failed ! => Status Code: {error} *****{Colors.DEFAULT}")
+
+                            # Ensure for ClientError => No retry !!
+                            if 400 <= response.status <= 500:
+                                try:
+                                    payload = response.text()
+                                except Exception as inner_e:
+                                    payload = inner_e
+                                return {
+                                    "success": False,
+                                    "status": response.status,
+                                    "payload": payload,
+                                    "error": f"ClientError --> {error}"
+                                }
+            
+            except aiohttp.ClientProxyConnectionError:
+                async with self._lock:
+                    await self.apply_proxy_penalty(proxy, "PROXY_CONNECTION_ERROR")
+                    # Reflect in stats
+                    self.__proxy_stats["failed_requests"] += 1
+                    self.__proxy_stats['total_requests'] += 1
+                    logger.error(f"{Colors.ERROR}***** RESULT: Proxy {proxy._url} Failed ! => Status Code: {error} *****{Colors.DEFAULT}")
+                pass
+            except aiohttp.ClientError:
+                pass
+            except asyncio.TimeoutError:
+                pass
+            except Exception as e:
+                pass
+
+
+                
+
+
+
+
 async def main():
     proxies = [
         {"host": "103.250.130.106", "port": 1111},
@@ -451,9 +598,12 @@ async def main():
     ]
 
     pm = ProxyManager(proxy_pool=proxies)
-    random_p = random.choice(pm.proxies)
+    # random_p = random.choice(pm.proxies)
     # ans = await pm._run_health_checkup(pm.proxies[0])
-    ans = await pm.apply_proxy_penalty(random_p, "Just a test")
-    print(ans)
+    # ans = await pm.apply_proxy_penalty(random_p, "Just a test")
+    for _ in range(2):
+        proxy = await pm.fetch_proxy()
+        print(proxy)
+    # print(ans)
 if __name__ == '__main__':
     asyncio.run(main())
