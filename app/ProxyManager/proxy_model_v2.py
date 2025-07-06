@@ -231,7 +231,7 @@ class ProxyManager:
             ban_duration: int = 600, # (Preferred Threshold 10 minutes)
             max_retries: int = 3,
             max_consecutive_failures: int = 3,
-            revival_check_interval: int = 600, # (Preferred Threshold 10 minutes)
+            revival_check_interval: int = 300, # (Preferred Threshold 5 minutes)
             request_timeout: int = 10,
             session_timeout: int = 10,
             health_check_url: str = "http://httpbin.org/ip",
@@ -240,7 +240,7 @@ class ProxyManager:
         self.proxy_pool = proxy_pool
         self.rate_limit_per_minute = rate_limit_per_minute
 
-        # self.___headers = self.__get_headers()
+        self.___headers = self.__get_headers()
 
         # Durations
         self.revival_check_interval = revival_check_interval
@@ -772,23 +772,38 @@ class ProxyManager:
         plt.xticks(rotation = 45, ha = "right")
         plt.tight_layout()
         plt.margins(0.1)
-        timestamp = datetime.now().strftime("%d_%m_%Y_%I_%M_%S")
-        plt.savefig(f"proxy_report_{timestamp}.svg")
+        # timestamp = datetime.now().strftime("%d_%m_%Y_%I_%M_%S")
+        # plt.savefig(f"proxy_report_{timestamp}.svg")
+        plt.savefig(f"proxy_report.svg")
+
 
 async def main():
-    proxies = [
-        {"host": "34.135.166.24", "port": 80},
-        {"host": "38.224.56.231", "port": 999},
-    ]
+    # Get all available proxies from source
+    proxies = []
+    with open("app/ProxyManager/source.txt") as fh:
+        lines = fh.readlines()
+        for line in lines:
+            if line.strip():
+                record = line.split()[:2]
+                host, port = record[0].split(":")
+                protocol = record[-1] if record[-1] else "http"
+                proxies.append({"host": host, "port": int(port), "protocol": protocol.lower()})
     
-    async with ProxyManager(proxy_pool=proxies) as pm:
-        # Create plotting process
+    # Async Context Manager
+    async with ProxyManager(
+        proxy_pool=proxies,
+        cooldown_duration=60,
+        ban_duration=300,
+        revival_check_interval=120,
+    ) as pm:
         tasks = []
-        target_url = "http://httpbin.org/ip"
-        task = asyncio.create_task(pm.make_request(target_url))
-        tasks.append(task)
+        target_url = "http://htpbin.org/ip"
+        for _ in range(10):
+            task = asyncio.create_task(pm.make_request(target_url))
+            tasks.append(task)
         result = await asyncio.gather(*tasks, return_exceptions=True)
-        print("\n\nResult is", result, sep = "\n")
+        print("#### The Result We Got ####")
+        print(result)    
         pm.performance_report
 if __name__ == '__main__':
     asyncio.run(main())
