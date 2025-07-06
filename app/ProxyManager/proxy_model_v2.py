@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Any, NoReturn
 from collections import deque
 import time
+from contextlib import suppress
 
 import sys
 import os
@@ -29,7 +30,7 @@ sys.path.append(parent_dir)
 import settings
 
 # Instantiate logger 
-logging.basicConfig(level = logging.INFO, format = "%(asctime)s - %(module)s - %(funcName)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S %p", handlers=[logging.StreamHandler(), logging.FileHandler(filename = settings.settings.log_file, mode='w', encoding='utf-8')])
+logging.basicConfig(level = logging.INFO, format = "%(asctime)s - %(module)s - %(funcName)s - %(lineno)d - %(message)s", datefmt = "%d/%m/%Y %I:%M:%S %p", handlers=[logging.StreamHandler(), logging.FileHandler(filename = "app/ProxyManager/proxy_manager_logs.log", mode='w', encoding='utf-8')])
 logger = logging.getLogger("__ProxyManager__")
 
 class Colors:
@@ -333,7 +334,7 @@ class ProxyManager:
                 # Perform regular maintenance @every 60 seconds
                 await asyncio.sleep(60)
                 if not self.shutdown.is_set():
-                    self._perform_maintenance()
+                    await self._perform_maintenance()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -795,16 +796,35 @@ async def main():
         cooldown_duration=60,
         ban_duration=300,
         revival_check_interval=120,
+        max_retries=10
     ) as pm:
         tasks = []
-        target_url = "http://htpbin.org/ip"
+        target_url = "https://www.google.com"
         for _ in range(10):
             task = asyncio.create_task(pm.make_request(target_url))
             tasks.append(task)
-        result = await asyncio.gather(*tasks, return_exceptions=True)
+        # result = await asyncio.gather(*tasks, return_exceptions=True)
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        result = None
+        for job in done:
+            result = job.result()
+            if result:
+                return result
+        
+        for job in pending:
+            job.cancel()
+            with suppress(asyncio.CancelledError):
+                await job
+        return None
+            
+
         print("#### The Result We Got ####")
         print(result)    
         pm.performance_report
 if __name__ == '__main__':
-    asyncio.run(main())
+    output = asyncio.run(main())
+    if output is None:
+        print("No proxy found !")
+    else:
+        print("Result is\n",output)
 
