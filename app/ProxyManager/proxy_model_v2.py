@@ -12,7 +12,7 @@ import random
 import urllib
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Dict, List, Any, NoReturn
+from typing import Optional, Dict, Tuple, List, Any, NoReturn
 from collections import deque
 import time
 from contextlib import suppress
@@ -346,7 +346,7 @@ class ProxyManager:
         async with self._lock:
             for proxy in self.proxies:
                 proxy._is_available
-            self._ensure_session
+            await self._ensure_session
 
     @property
     async def _ensure_session(self)->bool:
@@ -397,7 +397,8 @@ class ProxyManager:
                 
                 if not optimal_proxies:
                     random.shuffle(available_proxies)
-                    selected_proxy = random.choice(available_proxies)
+                    selected_proxy = available_proxies[0]
+                    # selected_proxy = random.choice(available_proxies)
                 else:
                     selected_proxy = min(optimal_proxies, key = lambda proxy: proxy.get_average_response_time)
             else:
@@ -538,8 +539,8 @@ class ProxyManager:
         json_data: Optional[Dict[str, Any]] = None,
         max_retries: Optional[int] = None,
         need_optimal: bool = False
-    )->Dict[str, Any]:
-        """Makes an intelligent HTTP request"""
+    )->Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Makes an intelligent HTTP request.\n```return (success, response, exception)"""
         
         # Set max retries if needed
         if not max_retries:
@@ -585,16 +586,20 @@ class ProxyManager:
                     if response.status < 400:
                         # Mark it as failed
                         async with self._lock:
+                            if "captcha" in response_data:
+                                logger.warning(f"{Colors.ERROR}***** RESULT: CAPTCHA encountered, retrying ... *****{Colors.DEFAULT}")
+                                await asyncio.sleep(60)
                             proxy.record_success(response_time=response_time)
                             # Reflect in the stats
                             self.__proxy_stats['successfull_requests'] += 1
                             self.__proxy_stats['total_requests'] += 1
                             logger.info(f"{Colors.SUCCESS}***** RESULT: Proxy {proxy._url} worked successfully ! *****{Colors.DEFAULT}")
-                            return {
-                                "success": True,
-                                "status": response.status,
-                                "data": response_data
-                            }
+                            return (True, response_data, None)
+                            # return {
+                            #     "success": True,
+                            #     "status": response.status,
+                            #     "data": response_data
+                            # }
                     else:
                         # Mark proxy as failed
                         async with self._lock:
@@ -611,12 +616,13 @@ class ProxyManager:
                                     payload = response.text()
                                 except Exception as inner_e:
                                     payload = inner_e
-                                return {
-                                    "success": False,
-                                    "status": response.status,
-                                    "payload": payload,
-                                    "error": f"ClientError --> {last_error}"
-                                }
+                                return (False, None, f"ClientError(f{last_error})")
+                                # return {
+                                #     "success": False,
+                                #     "status": response.status,
+                                #     "payload": payload,
+                                #     "error": f"ClientError --> {last_error}"
+                                # }
             
             except aiohttp.ClientProxyConnectionError:
                 async with self._lock:
@@ -659,10 +665,11 @@ class ProxyManager:
 
         logger.error(f"{Colors.ERROR}***** RESULT: Proxy {proxy._url} Failed ! => {last_error} *****{Colors.DEFAULT}")
 
-        return {
-            "success": False,
-            "critical_error": last_error
-        }
+        return (False, None, last_error)
+        # return {
+        #     "success": False,
+        #     "critical_error": last_error
+        # }
         
     # Statistics Related Operations
     @property
@@ -700,6 +707,8 @@ class ProxyManager:
                 "proxy": proxy._url,
                 "status": proxy.status,
                 "average_response_time": proxy.get_average_response_time,
+               
+               
                 "success_count": proxy.success_counts,
                 "failure_count": proxy.failure_counts,
                 "success_rate": proxy._get_success_rate,
@@ -799,32 +808,31 @@ async def main():
         max_retries=10
     ) as pm:
         tasks = []
-        target_url = "https://www.google.com"
+        target_url = "https://www.google.com" # Bypassing Google is the main challange => The proxy which bypasses successfully is of our interest
         for _ in range(10):
             task = asyncio.create_task(pm.make_request(target_url))
             tasks.append(task)
-        # result = await asyncio.gather(*tasks, return_exceptions=True)
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        # If want to check the overall running
+        result = await asyncio.gather(*tasks, return_exceptions=True)
+        print(result)
+        pm.performance_report
+        
+        # If want to get the first proxy which succeeds
+'''     
+        done_queue, pending_queue = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         result = None
-        for job in done:
+        for job in done_queue:
             result = job.result()
             if result:
                 return result
         
-        for job in pending:
+        for job in pending_queue:
             job.cancel()
             with suppress(asyncio.CancelledError):
                 await job
         return None
-            
-
-        print("#### The Result We Got ####")
-        print(result)    
-        pm.performance_report
+'''
+    
 if __name__ == '__main__':
-    output = asyncio.run(main())
-    if output is None:
-        print("No proxy found !")
-    else:
-        print("Result is\n",output)
+    asyncio.run(main())
 
